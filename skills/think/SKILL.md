@@ -1,6 +1,6 @@
 ---
 name: think
-description: Apply the Fable-derived 10-stage OBSERVE, OBSERVE, LISTEN, THINK, CONNECT, CONNECT, FEEL, ACCEPT, CREATE, GROW loop to consequential or ambiguous reasoning and decisions. Use for think this through, deep think, architecture review, postmortem, tradeoff analysis, or challenges to assumptions. This is a reasoning review, not a deterministic vault health check or repair workflow.
+description: "Apply the Fable-derived 10-stage OBSERVE, OBSERVE, LISTEN, THINK, CONNECT, CONNECT, FEEL, ACCEPT, CREATE, GROW loop to consequential or ambiguous vault and knowledge-base decisions. Use only on explicit /think requests or vault decision reviews (think this through for the wiki, vault tradeoff analysis, knowledge-base assumptions), not for generic coding or repository architecture reviews. This is a reasoning review, not a deterministic vault health check or repair workflow."
 ---
 
 # Think
@@ -28,12 +28,12 @@ quotation, locator, test result, consensus, or confidence level.
 
 ## The ten stages
 
-### 1. OBSERVE — external
+### 1. OBSERVE: external
 
 Read the actual inputs, current state, constraints, failures, and prior work.
 Distinguish what was inspected in full from what was sampled or assumed.
 
-### 2. OBSERVE — internal
+### 2. OBSERVE: internal
 
 Name the biases most likely to distort this decision: anchoring, ownership,
 novelty, familiarity, urgency, sunk cost, confirmation, or a desired verdict.
@@ -51,12 +51,12 @@ Reduce the problem to invariants, alternatives, tradeoffs, and failure modes.
 Prefer the smallest reversible test that could disprove the leading hypothesis.
 Treat failure behavior as part of the specification.
 
-### 5. CONNECT — lateral
+### 5. CONNECT: lateral
 
 Look for the same structure in adjacent components or another domain. Use an
 analogy only when its mapped similarities and limits are explicit.
 
-### 6. CONNECT — system
+### 6. CONNECT: system
 
 Trace upstream inputs, downstream consumers, ownership, state boundaries,
 interfaces, and recovery paths. Check whether a locally sound decision creates

@@ -8,6 +8,7 @@ import json
 import multiprocessing
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -56,6 +57,23 @@ def bundle(
         "expected_hashes": preconditions,
         "writes": writes,
     }
+
+
+def test_invalid_operation_types_fail_before_runtime_state() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        vault = make_vault(Path(directory) / "vault")
+        for value in (None, [], {}, 1, True, "unknown"):
+            operation = bundle("invalid-operation-type", [])
+            operation["operation_type"] = value
+            for action in (inspect_bundle, apply_bundle):
+                try:
+                    action(vault, operation)
+                except TransactionValidationError as exc:
+                    assert exc.code == "INVALID_OPERATION_TYPE"
+                else:
+                    raise AssertionError("invalid operation type must fail closed")
+                assert not (vault / ".vault-meta").exists()
+                assert not list((vault / "wiki").iterdir())
 
 
 def test_apply_and_idempotent_result() -> None:
@@ -910,6 +928,126 @@ def test_operation_types_enforce_least_privilege_path_contracts() -> None:
             raise AssertionError("fold must couple the fold page, index, and log")
 
 
+def test_canvas_catalog_avoids_wiki_index_basename() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        vault = make_vault(Path(td) / "vault")
+        catalog = bundle(
+            "canvas-catalog",
+            [
+                {
+                    "path": "wiki/canvases/_index.md",
+                    "mode": "create",
+                    "content": "# Canvases\n",
+                }
+            ],
+            operation_type="canvas",
+        )
+        assert inspect_bundle(vault, catalog)["valid"] is True
+
+        legacy = bundle(
+            "canvas-legacy-catalog",
+            [
+                {
+                    "path": "wiki/canvases/index.md",
+                    "mode": "create",
+                    "content": "# Canvases\n",
+                }
+            ],
+            operation_type="canvas",
+        )
+        try:
+            inspect_bundle(vault, legacy)
+        except TransactionValidationError as exc:
+            assert exc.code == "WRITE_SCOPE_VIOLATION"
+        else:
+            raise AssertionError("canvas catalog must not shadow wiki/index.md")
+
+        # Vaults keep completed journals that wrote the legacy catalog; they
+        # must still validate, or every later apply fails with CORRUPT_JOURNAL.
+        transaction_module._validate_operation_write_scope(
+            "canvas",
+            "wiki/canvases/index.md",
+            write_mode="create",
+            journal_replay=True,
+        )
+
+
+def test_legacy_canvas_catalog_journals_stay_recoverable() -> None:
+    # A completed journal from a release that wrote the legacy catalog must
+    # not make every later apply fail with CORRUPT_JOURNAL.
+    with tempfile.TemporaryDirectory() as td:
+        vault = make_vault(Path(td) / "vault")
+        legacy_catalog = bundle(
+            "canvas-legacy-release",
+            [
+                {
+                    "path": "wiki/canvases/index.md",
+                    "mode": "create",
+                    "content": "# Canvases\n",
+                }
+            ],
+            operation_type="canvas",
+        )
+        current = transaction_module._CANVAS_CATALOG_PATH
+        transaction_module._CANVAS_CATALOG_PATH = "wiki/canvases/index.md"
+        try:
+            apply_bundle(vault, legacy_catalog)
+        finally:
+            transaction_module._CANVAS_CATALOG_PATH = current
+
+        result = apply_bundle(
+            vault,
+            bundle(
+                "canvas-after-legacy",
+                [
+                    {
+                        "path": "wiki/canvases/_index.md",
+                        "mode": "create",
+                        "content": "# Canvases\n",
+                    }
+                ],
+                operation_type="canvas",
+            ),
+        )
+        assert result["changed_paths"] == ["wiki/canvases/_index.md"]
+
+    # An interrupted legacy journal must still roll back.
+    with tempfile.TemporaryDirectory() as td:
+        vault = make_vault(Path(td) / "vault")
+        catalog = vault / "wiki/canvases/index.md"
+        catalog.parent.mkdir()
+        catalog.write_text("old\n")
+        tx = vault / ".vault-meta/transactions/canvas-legacy-crashed"
+        backups = tx / "backups"
+        backups.mkdir(parents=True)
+        (backups / "0000.original").write_text("old\n")
+        catalog.write_text("new\n")
+        journal = {
+            "schema": "claude-obsidian.transaction-journal.v1",
+            "operation_id": "canvas-legacy-crashed",
+            "operation_type": "canvas",
+            "state": "applying",
+            "writes": [
+                {
+                    "path": "wiki/canvases/index.md",
+                    "mode": "replace",
+                    "new_sha256": sha256_file(catalog),
+                    "original_sha256": sha256_file(backups / "0000.original"),
+                    "original_mode": 0o644,
+                    "new_mode": 0o644,
+                    "backup": "0000.original",
+                }
+            ],
+            "applied": [],
+        }
+        (tx / "journal.json").write_text(json.dumps(journal))
+        with MutationLock(vault) as mutation_lock:
+            assert recover_incomplete(vault, mutation_lock=mutation_lock) == [
+                "canvas-legacy-crashed"
+            ]
+        assert catalog.read_text() == "old\n"
+
+
 def test_casefold_aliases_and_bundle_collisions_fail_portably() -> None:
     with tempfile.TemporaryDirectory() as td:
         vault = make_vault(Path(td) / "vault")
@@ -1694,6 +1832,11 @@ def test_operation_id_cannot_hide_different_bundle() -> None:
             "same-id", [{"path": "wiki/A.md", "mode": "create", "content": "# A\n"}]
         )
         apply_bundle(vault, first)
+        before = {
+            path.relative_to(vault): (path.read_bytes(), path.stat().st_mode)
+            for path in vault.rglob("*")
+            if path.is_file()
+        }
         second = bundle(
             "same-id", [{"path": "wiki/B.md", "mode": "create", "content": "# B\n"}]
         )
@@ -1703,6 +1846,60 @@ def test_operation_id_cannot_hide_different_bundle() -> None:
             assert exc.code == "OPERATION_ID_REUSED"
         else:
             raise AssertionError("operation ID reuse must fail")
+        assert before == {
+            path.relative_to(vault): (path.read_bytes(), path.stat().st_mode)
+            for path in vault.rglob("*")
+            if path.is_file()
+        }
+        assert not (vault / "wiki/B.md").exists()
+
+
+def test_corrupt_prior_result_hash_metadata_precedes_reuse_comparison() -> None:
+    for field in ("bundle_sha256", "expanded_bundle_sha256", "approval_sha256", "operation_type"):
+        for mutation in ("missing", "nonstring", "bad-hash"):
+            with tempfile.TemporaryDirectory() as td:
+                vault = make_vault(Path(td) / "vault")
+                operation = bundle(
+                    "corrupt-prior-metadata",
+                    [{"path": "wiki/A.md", "mode": "create", "content": "# A\n"}],
+                )
+                approval = inspect_bundle(vault, operation)["approval_sha256"]
+                apply_bundle(vault, operation, approved_plan_sha256=approval)
+                result_path = (
+                    vault
+                    / ".vault-meta/transactions/corrupt-prior-metadata/changed-paths.json"
+                )
+                result = json.loads(result_path.read_text(encoding="utf-8"))
+                if mutation == "missing":
+                    result.pop(field)
+                elif mutation == "nonstring":
+                    result[field] = []
+                else:
+                    result[field] = "g" * 64
+                result_path.write_text(json.dumps(result), encoding="utf-8")
+                before = {
+                    path.relative_to(vault): (path.read_bytes(), path.stat().st_mode)
+                    for path in vault.rglob("*")
+                    if path.is_file()
+                }
+                try:
+                    apply_bundle(vault, operation, approved_plan_sha256=approval)
+                except TransactionRecoveryError as exc:
+                    assert exc.code == "CORRUPT_RESULT", (
+                        field,
+                        mutation,
+                        exc.code,
+                        str(exc),
+                    )
+                else:
+                    raise AssertionError(
+                        f"corrupt prior {field} metadata was accepted: {mutation}"
+                    )
+                assert before == {
+                    path.relative_to(vault): (path.read_bytes(), path.stat().st_mode)
+                    for path in vault.rglob("*")
+                    if path.is_file()
+                }
 
 
 def test_inspect_is_read_only() -> None:
@@ -2558,6 +2755,106 @@ def test_recover_interrupted_journal() -> None:
         assert original.read_text() == "old\n"
 
 
+def test_recovery_conflicts_when_a_replace_target_was_deleted_externally() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        vault = make_vault(Path(td) / "vault")
+        missing = vault / "wiki/Missing.md"
+        replacement = vault / "wiki/Replacement.md"
+        already_old = vault / "wiki/Already-Old.md"
+        created = vault / "wiki/Created.md"
+        absent_create = vault / "wiki/Absent-Create.md"
+        old_missing = b"old missing\n"
+        old_replacement = b"old replacement\n"
+        new_replacement = b"new replacement\n"
+        old_already = b"already restored\n"
+        new_already = b"transaction version\n"
+        created_content = b"created by transaction\n"
+        replacement.write_bytes(new_replacement)
+        already_old.write_bytes(old_already)
+        created.write_bytes(created_content)
+
+        transaction = vault / ".vault-meta/transactions/missing-replace"
+        backups = transaction / "backups"
+        backups.mkdir(parents=True)
+        originals = (old_missing, old_replacement, old_already)
+        for index, content in enumerate(originals):
+            (backups / f"{index:04d}.original").write_bytes(content)
+        writes = [
+            {
+                "path": "wiki/Missing.md",
+                "mode": "replace",
+                "new_sha256": hashlib.sha256(b"new missing\n").hexdigest(),
+                "original_sha256": hashlib.sha256(old_missing).hexdigest(),
+                "original_mode": 0o644,
+                "new_mode": 0o644,
+                "backup": "0000.original",
+            },
+            {
+                "path": "wiki/Replacement.md",
+                "mode": "replace",
+                "new_sha256": hashlib.sha256(new_replacement).hexdigest(),
+                "original_sha256": hashlib.sha256(old_replacement).hexdigest(),
+                "original_mode": 0o644,
+                "new_mode": 0o644,
+                "backup": "0001.original",
+            },
+            {
+                "path": "wiki/Already-Old.md",
+                "mode": "replace",
+                "new_sha256": hashlib.sha256(new_already).hexdigest(),
+                "original_sha256": hashlib.sha256(old_already).hexdigest(),
+                "original_mode": 0o644,
+                "new_mode": 0o644,
+                "backup": "0002.original",
+            },
+            {
+                "path": "wiki/Created.md",
+                "mode": "create",
+                "new_sha256": hashlib.sha256(created_content).hexdigest(),
+                "original_sha256": None,
+                "original_mode": None,
+                "new_mode": 0o644,
+                "backup": "0003.original",
+            },
+            {
+                "path": "wiki/Absent-Create.md",
+                "mode": "create",
+                "new_sha256": hashlib.sha256(b"absent create\n").hexdigest(),
+                "original_sha256": None,
+                "original_mode": None,
+                "new_mode": 0o644,
+                "backup": "0004.original",
+            },
+        ]
+        journal = {
+            "schema": "claude-obsidian.transaction-journal.v1",
+            "operation_id": "missing-replace",
+            "operation_type": "generic",
+            "state": "applying",
+            "writes": writes,
+            "applied": [write["path"] for write in writes],
+        }
+        (transaction / "journal.json").write_text(json.dumps(journal), encoding="utf-8")
+
+        try:
+            with MutationLock(vault) as mutation_lock:
+                recover_incomplete(vault, mutation_lock=mutation_lock)
+        except TransactionRecoveryError as exc:
+            assert exc.code == "ROLLBACK_FAILED", (exc.code, str(exc))
+            assert "wiki/Missing.md" in str(exc)
+        else:
+            raise AssertionError("a missing replacement target must conflict during recovery")
+
+        assert not missing.exists()
+        assert replacement.read_bytes() == old_replacement
+        assert already_old.read_bytes() == old_already
+        assert not created.exists()
+        assert not absent_create.exists()
+        retained = json.loads((transaction / "journal.json").read_text(encoding="utf-8"))
+        assert retained["state"] == "rollback-failed"
+        assert any("wiki/Missing.md" in item for item in retained["recovery_failures"])
+
+
 def test_recovery_rejects_unbound_or_indirect_backups_before_any_write() -> None:
     attacks = ("absolute", "traversal", "symlink", "wrong-index")
     for attack in attacks:
@@ -2778,6 +3075,80 @@ def test_recovery_always_correlates_and_validates_existing_results() -> None:
                 raise AssertionError(f"recovery accepted result drift: {drift}")
 
 
+def test_completed_replay_requires_bound_journal_and_bundle() -> None:
+    import copy
+
+    for change in ("missing-journal", "missing-bundle", "empty-coverage", "status", "journal-state-type",
+                   "operation-id", "operation-type", "journal-coverage", "saved-bundle"):
+        with tempfile.TemporaryDirectory() as td:
+            vault = make_vault(Path(td) / "vault")
+            operation = bundle("bound-replay", [
+                {"path": "wiki/one.md", "mode": "create", "content": "one\n"},
+                {"path": "wiki/two.md", "mode": "create", "content": "two\n"},
+            ])
+            approval = inspect_bundle(vault, operation)["approval_sha256"]
+            result = apply_bundle(vault, operation, approved_plan_sha256=approval)
+            directory = vault / ".vault-meta/transactions/bound-replay"
+            result_path = directory / "changed-paths.json"
+            journal_path = directory / "journal.json"
+            saved_path = directory / "bundle.json"
+            changed = copy.deepcopy(result)
+            if change == "missing-journal":
+                journal_path.unlink()
+            elif change == "missing-bundle":
+                saved_path.unlink()
+            elif change == "empty-coverage":
+                changed.update(changed_paths=[], hashes={}, modes={})
+            elif change == "status":
+                changed["status"] = "failed"
+            elif change == "operation-id":
+                changed["operation_id"] = "another-operation"
+            elif change == "operation-type":
+                changed["operation_type"] = "save"
+            elif change == "journal-state-type":
+                journal = json.loads(journal_path.read_text())
+                journal["state"] = ["complete"]
+                journal_path.write_text(json.dumps(journal))
+            elif change == "journal-coverage":
+                journal = json.loads(journal_path.read_text())
+                journal["writes"] = journal["writes"][:1]
+                journal_path.write_text(json.dumps(journal))
+                changed["changed_paths"] = changed["changed_paths"][:1]
+                changed["hashes"].pop("wiki/two.md")
+                changed["modes"].pop("wiki/two.md")
+            else:
+                saved = json.loads(saved_path.read_text())
+                saved["writes"][0]["content"] = "different\n"
+                saved_path.write_text(json.dumps(saved))
+            result_path.write_text(json.dumps(changed))
+            before = {p.relative_to(vault).as_posix(): p.read_bytes()
+                      for p in vault.rglob("*") if p.is_file()}
+            try:
+                apply_bundle(vault, operation, approved_plan_sha256=approval)
+            except TransactionError:
+                pass
+            else:
+                raise AssertionError(f"replay accepted unbound completion evidence: {change}")
+            after = {p.relative_to(vault).as_posix(): p.read_bytes()
+                     for p in vault.rglob("*") if p.is_file()}
+            assert before == after, change
+
+
+def test_unrelated_operation_preserves_receipt_only_history() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        vault = make_vault(Path(td) / "vault")
+        directory = vault / ".vault-meta/transactions/legacy-receipt"
+        directory.mkdir(parents=True)
+        receipt = b'{"legacy":true}\n'
+        (directory / "changed-paths.json").write_bytes(receipt)
+        operation = bundle("new-after-legacy", [
+            {"path": "wiki/new.md", "mode": "create", "content": "new\n"},
+        ])
+        result = apply_bundle(vault, operation)
+        assert result["status"] == "complete"
+        assert (directory / "changed-paths.json").read_bytes() == receipt
+
+
 def test_ten_concurrent_address_transactions_remain_consistent() -> None:
     with tempfile.TemporaryDirectory() as td:
         vault = make_vault(Path(td) / "vault")
@@ -2811,7 +3182,317 @@ def test_ten_concurrent_address_transactions_remain_consistent() -> None:
             assert f"address: {address}" in page
 
 
+def test_external_change_to_an_unapplied_target_rolls_back_and_unblocks() -> None:
+    for change in ("delete", "edit"):
+        with tempfile.TemporaryDirectory() as td:
+            vault = make_vault(Path(td) / "vault")
+            for leaf in ("A", "B", "C"):
+                (vault / f"wiki/{leaf}.md").write_text(f"old {leaf}\n", encoding="utf-8")
+            operation = bundle(
+                f"unapplied-{change}",
+                [{"path": f"wiki/{leaf}.md", "mode": "replace", "content": f"new {leaf}\n"} for leaf in ("A", "B", "C")],
+                {f"wiki/{leaf}.md": sha256_file(vault / f"wiki/{leaf}.md") for leaf in ("A", "B", "C")},
+            )
+            approval = inspect_bundle(vault, operation)["approval_sha256"]
+            target = vault / "wiki/B.md"
+
+            def external_editor(path: str, index: int) -> None:
+                if index == 1:
+                    if change == "delete":
+                        target.unlink()
+                    else:
+                        target.write_text("user edit\n", encoding="utf-8")
+                    # A later untouched target also changes; it was never written.
+                    (vault / "wiki/C.md").write_text("later user edit\n", encoding="utf-8")
+
+            try:
+                apply_bundle(vault, operation, approved_plan_sha256=approval, progress=external_editor)
+            except TransactionConflict as exc:
+                assert exc.code == "EXPECTED_HASH_MISMATCH", (change, exc.code, str(exc))
+            else:
+                raise AssertionError("an external change before apply must conflict")
+            assert (vault / "wiki/A.md").read_text(encoding="utf-8") == "old A\n"
+            if change == "delete":
+                assert not target.exists(), "an externally deleted target must not be resurrected"
+            else:
+                assert target.read_text(encoding="utf-8") == "user edit\n"
+            assert (vault / "wiki/C.md").read_text(encoding="utf-8") == "later user edit\n"
+            journal = json.loads(
+                (vault / f".vault-meta/transactions/unapplied-{change}/journal.json").read_text()
+            )
+            assert journal["state"] == "rolled-back", journal
+            assert journal["applied"] == ["wiki/A.md"]
+            assert "recovery_failures" not in journal
+            unrelated = bundle("unrelated-after-conflict", [{"path": "wiki/D.md", "mode": "create", "content": "D\n"}])
+            assert apply_bundle(vault, unrelated)["status"] == "complete"
+            assert (vault / "wiki/D.md").read_text(encoding="utf-8") == "D\n"
+
+
+def test_never_started_write_stays_out_of_failed_or_interrupted_rollback() -> None:
+    # A rollback that fails, or a process that dies before rolling back, must
+    # not later widen recovery to a target whose write never began.
+    for scenario in ("rollback-failed", "identical-create", "crash-before-rollback"):
+        with tempfile.TemporaryDirectory() as td:
+            vault = make_vault(Path(td) / "vault")
+            (vault / "wiki/A.md").write_text("old A\n", encoding="utf-8")
+            if scenario == "identical-create":
+                writes = [
+                    {"path": "wiki/A.md", "mode": "replace", "content": "new A\n"},
+                    {"path": "wiki/B.md", "mode": "create", "content": "shared B\n"},
+                ]
+                expected = {"wiki/A.md": sha256_file(vault / "wiki/A.md"), "wiki/B.md": None}
+            else:
+                (vault / "wiki/B.md").write_text("old B\n", encoding="utf-8")
+                writes = [
+                    {"path": f"wiki/{leaf}.md", "mode": "replace", "content": f"new {leaf}\n"}
+                    for leaf in ("A", "B")
+                ]
+                expected = {f"wiki/{leaf}.md": sha256_file(vault / f"wiki/{leaf}.md") for leaf in ("A", "B")}
+            operation = bundle(f"bounded-{scenario}", writes, expected)
+            external_b = "shared B\n" if scenario == "identical-create" else "user B\n"
+            if scenario == "crash-before-rollback":
+                bundle_path = Path(td) / "bundle.json"
+                bundle_path.write_text(json.dumps(operation), encoding="utf-8")
+                child = (
+                    "import json, os, sys\n"
+                    "from pathlib import Path\n"
+                    "sys.path.insert(0, sys.argv[1])\n"
+                    "import claude_obsidian.transaction as t\n"
+                    "vault = Path(sys.argv[2])\n"
+                    "t._restore_journal = lambda *a, **k: os._exit(9)\n"
+                    "def edit(path, index):\n"
+                    "    if index == 1:\n"
+                    "        (vault / 'wiki/B.md').write_text('user B\\n', encoding='utf-8')\n"
+                    "t.apply_bundle(vault, json.loads(Path(sys.argv[3]).read_text()), progress=edit)\n"
+                )
+                completed = subprocess.run(
+                    [sys.executable, "-B", "-c", child, str(ROOT), str(vault), str(bundle_path)],
+                    check=False,
+                )
+                assert completed.returncode == 9, completed.returncode
+                with MutationLock(vault, timeout=2, force_stale_lock=True) as lock:
+                    assert recover_incomplete(vault, mutation_lock=lock) == [operation["operation_id"]]
+            else:
+                def external_editor(path: str, index: int) -> None:
+                    if index == 1:
+                        (vault / "wiki/A.md").write_text("user A\n", encoding="utf-8")
+                        (vault / "wiki/B.md").write_text(external_b, encoding="utf-8")
+
+                try:
+                    apply_bundle(vault, operation, progress=external_editor)
+                except TransactionRecoveryError as exc:
+                    assert exc.code == "ROLLBACK_FAILED", exc.code
+                    assert "wiki/B.md" not in str(exc), str(exc)
+                else:
+                    raise AssertionError("an edited applied target must fail rollback")
+                # The user resolves the reported target and keeps their own B.
+                (vault / "wiki/A.md").write_text("old A\n", encoding="utf-8")
+                assert recover_incomplete(vault) == [operation["operation_id"]]
+            assert (vault / "wiki/A.md").read_text(encoding="utf-8") == "old A\n"
+            assert (vault / "wiki/B.md").read_text(encoding="utf-8") == external_b, scenario
+            journal = json.loads(
+                (vault / f".vault-meta/transactions/{operation['operation_id']}/journal.json").read_text()
+            )
+            assert journal["state"] == "rolled-back", journal
+            assert journal["in_flight"] is None, journal
+            unrelated = bundle(f"after-{scenario}", [{"path": "wiki/D.md", "mode": "create", "content": "D\n"}])
+            assert apply_bundle(vault, unrelated)["status"] == "complete"
+
+def test_recovery_skips_journal_writes_that_never_started() -> None:
+    for state in ("applying", "prepared"):
+        with tempfile.TemporaryDirectory() as td:
+            vault = make_vault(Path(td) / "vault")
+            transaction = vault / ".vault-meta/transactions/never-started"
+            backups = transaction / "backups"
+            backups.mkdir(parents=True)
+            writes = []
+            for index, leaf in enumerate(("A", "B", "C")):
+                old = f"old {leaf}\n".encode()
+                (backups / f"{index:04d}.original").write_bytes(old)
+                writes.append({
+                    "path": f"wiki/{leaf}.md",
+                    "mode": "replace",
+                    "new_sha256": hashlib.sha256(f"new {leaf}\n".encode()).hexdigest(),
+                    "original_sha256": hashlib.sha256(old).hexdigest(),
+                    "original_mode": 0o644,
+                    "new_mode": 0o644,
+                    "backup": f"{index:04d}.original",
+                })
+            # A applied, B in flight (written, not yet journaled), C never started
+            # and later deleted by an external editor.
+            (vault / "wiki/A.md").write_text("new A\n" if state == "applying" else "old A\n")
+            (vault / "wiki/B.md").write_text("new B\n" if state == "applying" else "user B\n")
+            journal = {
+                "schema": "claude-obsidian.transaction-journal.v1",
+                "operation_id": "never-started",
+                "operation_type": "generic",
+                "state": state,
+                "writes": writes,
+                "applied": ["wiki/A.md"] if state == "applying" else [],
+            }
+            (transaction / "journal.json").write_text(json.dumps(journal), encoding="utf-8")
+            with MutationLock(vault) as mutation_lock:
+                assert recover_incomplete(vault, mutation_lock=mutation_lock) == ["never-started"]
+            assert (vault / "wiki/A.md").read_text() == "old A\n"
+            assert (vault / "wiki/B.md").read_text() == ("old B\n" if state == "applying" else "user B\n")
+            assert not (vault / "wiki/C.md").exists()
+            retained = json.loads((transaction / "journal.json").read_text(encoding="utf-8"))
+            assert retained["state"] == "rolled-back", retained
+
+
+def _replayable_operation(vault: Path, operation_id: str) -> tuple[dict, str]:
+    (vault / "wiki/A.md").write_text("old A\n", encoding="utf-8")
+    operation = bundle(
+        operation_id,
+        [
+            {"path": "wiki/A.md", "mode": "replace", "content": "new A\n"},
+            {"path": "wiki/B.md", "mode": "create", "content": "B\n"},
+        ],
+        {"wiki/A.md": sha256_file(vault / "wiki/A.md")},
+    )
+    approval = inspect_bundle(vault, operation)["approval_sha256"]
+    apply_bundle(vault, operation, approved_plan_sha256=approval)
+    return operation, approval
+
+
+def test_malformed_replay_and_recovery_state_are_controlled_errors() -> None:
+    deep = "[" * 200_000 + "]" * 200_000
+
+    def edit_json(name: str, change):
+        def apply(directory: Path) -> None:
+            document = json.loads((directory / name).read_text())
+            change(document)
+            (directory / name).write_text(json.dumps(document))
+        return apply
+
+    replay_cases = {
+        "deep-result": lambda directory: (directory / "changed-paths.json").write_text(deep),
+        "deep-journal": lambda directory: (directory / "journal.json").write_text(deep),
+        "deep-bundle": lambda directory: (directory / "bundle.json").write_text(deep),
+        "journal-mode-list": edit_json("journal.json", lambda d: d["writes"][0].__setitem__("mode", ["replace"])),
+        "journal-state-prepared": edit_json("journal.json", lambda d: d.__setitem__("state", "prepared")),
+    }
+    for name, mutate in replay_cases.items():
+        with tempfile.TemporaryDirectory() as td:
+            vault = make_vault(Path(td) / "vault")
+            operation, approval = _replayable_operation(vault, "malformed-replay")
+            mutate(vault / ".vault-meta/transactions/malformed-replay")
+            before = {p.relative_to(vault).as_posix(): p.read_bytes() for p in vault.rglob("*") if p.is_file()}
+            try:
+                apply_bundle(vault, operation, approved_plan_sha256=approval)
+            except TransactionError as exc:
+                assert exc.code in {"CORRUPT_RESULT", "CORRUPT_RUNTIME_STATE", "CORRUPT_JOURNAL"}, (name, exc.code)
+            else:
+                raise AssertionError(f"malformed replay state was accepted: {name}")
+            after = {p.relative_to(vault).as_posix(): p.read_bytes() for p in vault.rglob("*") if p.is_file()}
+            assert before == after, name
+            assert not (vault / ".vault-meta/mutation.lock").exists(), name
+
+    recovery_cases = {
+        "operation-type-list": lambda d: d.__setitem__("operation_type", ["generic"]),
+        "mode-list": lambda d: d["writes"][0].__setitem__("mode", ["replace"]),
+    }
+    for name, change in recovery_cases.items():
+        with tempfile.TemporaryDirectory() as td:
+            vault = make_vault(Path(td) / "vault")
+            _replayable_operation(vault, "malformed-recovery")
+            directory = vault / ".vault-meta/transactions/malformed-recovery"
+            (directory / "changed-paths.json").unlink()
+            journal = json.loads((directory / "journal.json").read_text())
+            journal["state"] = "applying"
+            change(journal)
+            (directory / "journal.json").write_text(json.dumps(journal))
+            try:
+                recover_incomplete(vault)
+            except TransactionRecoveryError as exc:
+                assert exc.code == "CORRUPT_JOURNAL", (name, exc.code)
+            else:
+                raise AssertionError(f"malformed recovery journal was accepted: {name}")
+            assert (vault / "wiki/A.md").read_text() == "new A\n"
+
+    with tempfile.TemporaryDirectory() as td:
+        vault = make_vault(Path(td) / "vault")
+        path = Path(td) / "deep.json"
+        path.write_text(deep)
+        listed = Path(td) / "listed.json"
+        listed.write_text(json.dumps(bundle("listed-mode", [{"path": "wiki/x.md", "mode": ["create"], "content": "x\n"}])))
+        for source, code in ((path, "INVALID_BUNDLE"), (listed, "INVALID_WRITE_MODE")):
+            for action in (inspect_bundle, apply_bundle):
+                try:
+                    action(vault, source)
+                except TransactionValidationError as exc:
+                    assert exc.code == code, (source.name, exc.code)
+                else:
+                    raise AssertionError(f"malformed bundle was accepted: {source.name}")
+        assert not (vault / "wiki/x.md").exists()
+        assert not (vault / ".vault-meta/transactions/listed-mode").exists()
+        assert not (vault / ".vault-meta/mutation.lock").exists()
+
+
+def _run_bounded(program: str, *args: str) -> subprocess.CompletedProcess:
+    """Run a probe in a child so a blocking FIFO open fails the test, not hangs it."""
+
+    try:
+        return subprocess.run(
+            [sys.executable, "-B", "-c", program, *args],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(f"probe blocked: {program[:200]}") from exc
+
+
+def test_fifo_targets_and_retained_paths_fail_without_blocking() -> None:
+    if not hasattr(os, "mkfifo"):
+        return
+    with tempfile.TemporaryDirectory() as td:
+        vault = make_vault(Path(td) / "vault")
+        os.mkfifo(vault / "wiki/Pipe.md")
+        program = """import sys
+from pathlib import Path
+from claude_obsidian.transaction import TransactionError, _safe_file_state, read_vault_regular, inspect_bundle, BUNDLE_SCHEMA
+vault = Path(sys.argv[1])
+for probe in (lambda: read_vault_regular(vault, 'wiki/Pipe.md'), lambda: _safe_file_state(vault, 'wiki/Pipe.md'),
+              lambda: inspect_bundle(vault, {'schema': BUNDLE_SCHEMA, 'operation_id': 'fifo-target', 'operation_type': 'generic',
+                                             'expected_hashes': {'wiki/Pipe.md': '0' * 64},
+                                             'writes': [{'path': 'wiki/Pipe.md', 'mode': 'replace', 'content': 'x\\n'}]})):
+    try:
+        probe()
+    except TransactionError as exc:
+        print(exc.code)
+    else:
+        print('ACCEPTED')
+"""
+        run = _run_bounded(program, str(vault))
+        assert run.returncode == 0, run.stderr
+        assert run.stdout.split() == ["UNSAFE_VAULT_PATH"] * 3, run.stdout
+
+    with tempfile.TemporaryDirectory() as td:
+        vault = make_vault(Path(td) / "vault")
+        operation, approval = _replayable_operation(vault, "fifo-replay")
+        (vault / "wiki/B.md").unlink()
+        os.mkfifo(vault / "wiki/B.md")
+        source = Path(td) / "bundle.json"
+        source.write_text(json.dumps(operation))
+        run = _run_bounded(
+            "import runpy, sys; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')",
+            str(ROOT / "scripts/claude-obsidian.py"), "transaction", "apply", str(source),
+            "--vault", str(vault), "--approved-plan-sha256", approval,
+        )
+        assert run.returncode == 75, (run.returncode, run.stderr)
+        assert "OPERATION_RESULT_DRIFT" in run.stderr and "Traceback" not in run.stderr, run.stderr
+        assert not (vault / ".vault-meta/mutation.lock").exists()
+
+
 def main() -> None:
+    test_invalid_operation_types_fail_before_runtime_state()
+    test_external_change_to_an_unapplied_target_rolls_back_and_unblocks()
+    test_recovery_skips_journal_writes_that_never_started()
+    test_never_started_write_stays_out_of_failed_or_interrupted_rollback()
+    test_malformed_replay_and_recovery_state_are_controlled_errors()
+    test_fifo_targets_and_retained_paths_fail_without_blocking()
+    test_canvas_structures_and_reference_paths_are_validated_before_writes()
+    test_base_checks_report_the_supported_validation_depth()
+    test_legacy_canvas_content_stays_recoverable()
     multiprocessing.set_start_method("fork" if os.name != "nt" else "spawn", force=True)
     test_apply_and_idempotent_result()
     test_failure_rolls_back_every_write()
@@ -2827,6 +3508,8 @@ def main() -> None:
     test_all_runtime_lock_cache_and_temp_paths_are_reserved()
     test_product_runtime_and_declared_operation_scopes_are_enforced()
     test_operation_types_enforce_least_privilege_path_contracts()
+    test_canvas_catalog_avoids_wiki_index_basename()
+    test_legacy_canvas_catalog_journals_stay_recoverable()
     test_casefold_aliases_and_bundle_collisions_fail_portably()
     test_transaction_size_limits_match_recovery_and_reject_nonregular_content()
     test_parent_swap_cannot_redirect_a_later_write()
@@ -2847,6 +3530,7 @@ def main() -> None:
     test_idempotent_replay_rejects_byte_and_mode_drift()
     test_completed_history_drift_does_not_block_unrelated_new_operation()
     test_operation_id_cannot_hide_different_bundle()
+    test_corrupt_prior_result_hash_metadata_precedes_reuse_comparison()
     test_inspect_is_read_only()
     test_binary_content_file_is_hash_checked_and_create_only()
     test_fresh_lock_survives_and_times_out()
@@ -2865,15 +3549,717 @@ def main() -> None:
     test_read_runtime_bytes_fails_closed_on_a_same_size_content_change()
     test_runtime_directory_cardinality_and_removal_are_bounded()
     test_runtime_removal_enumerates_through_a_fresh_descriptor()
+    test_remove_operation_closes_directory_descriptors_before_rmdir()
+    test_completed_history_recovery_skips_backup_reads_and_alias_scans()
+    test_prune_transactions_skips_active_and_pending_checkpoints_and_unbricks_cap()
+    test_validate_markdown_accepts_crlf_empty_eof_and_yaml_ellipsis()
+    test_lock_helpers_handle_boot_id_flock_held_permission_error_and_sigterm_guard()
+    test_lock_start_ticks_and_nonlocal_fstatfs_rejection()
+    test_audit_remediation_invariants_for_address_requests_content_file_prune_and_rollback()
     test_mutation_and_runtime_descriptors_do_not_leak()
     test_recover_interrupted_journal()
+    test_recovery_conflicts_when_a_replace_target_was_deleted_externally()
     test_recovery_rejects_unbound_or_indirect_backups_before_any_write()
     test_recovery_covers_orphan_and_finalization_windows()
     test_complete_result_reconstruction_uses_bounded_journal_validation()
     test_complete_result_reconstruction_rejects_existing_portable_alias()
     test_recovery_always_correlates_and_validates_existing_results()
+    test_completed_replay_requires_bound_journal_and_bundle()
+    test_unrelated_operation_preserves_receipt_only_history()
     test_ten_concurrent_address_transactions_remain_consistent()
     print("All transaction tests passed.")
+
+
+def test_canvas_structures_and_reference_paths_are_validated_before_writes() -> None:
+    import copy
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        vault = make_vault(base / "vault")
+        (vault / "wiki/Existing.md").write_text("# Existing\n")
+        (base / "outside.md").write_text("private\n")
+        (vault / "wiki/Alias.md").symlink_to(base / "outside.md")
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(vault / "wiki/Pipe.md")
+        canvas_path = "wiki/canvases/board.canvas"
+        document = {
+            "custom": {"keep": [3, 2, 1]},
+            "nodes": [
+                {"id": "first", "type": "file", "file": "wiki/Existing.md", "subpath": "#Existing", "x": 0, "y": 0, "width": 200, "height": 100, "vendor": True},
+                {"id": "second", "type": "text", "text": "Hello", "x": -300, "y": 0, "width": 200, "height": 100},
+            ],
+            "edges": [{"id": "edge", "fromNode": "first", "toNode": "second", "custom": 9}],
+        }
+        invalid = []
+        for value in ("not json", "[]", '{"nodes":[],"nodes":[],"edges":[]}'):
+            invalid.append(value)
+        for field, value in (("id", "second"), ("type", "unknown"), ("width", 0), ("height", True), ("x", float("inf")), ("file", "../outside.md"), ("file", "/tmp/outside.md"), ("file", "~/outside.md"), ("file", "wiki/Missing.md"), ("file", "wiki/Alias.md"), ("file", "C:/outside.md"), ("file", "wiki/Existing.md#Existing")):
+            candidate = copy.deepcopy(document)
+            candidate["nodes"][0][field] = value
+            invalid.append(json.dumps(candidate))
+        for field, value in (("toNode", "absent"), ("id", "first"), ("toSide", "diagonal"), ("fromEnd", "circle")):
+            candidate = copy.deepcopy(document)
+            candidate["edges"][0][field] = value
+            invalid.append(json.dumps(candidate))
+        for node in (
+            {"id": "third", "type": "group", "label": 1},
+            {"id": "third", "type": "group", "background": "../outside.md"},
+            {"id": "third", "type": "group", "backgroundStyle": "stretch"},
+            {"id": "third", "type": "link", "url": "http://example.org"},
+            {"id": "third", "type": "link", "url": "https://user:secret@example.org"},
+            {"id": "third", "type": "link", "url": "https://example.org/?api_key=private"},
+        ):
+            candidate = copy.deepcopy(document)
+            candidate["nodes"].append({"x": 0, "y": 200, "width": 200, "height": 100, **node})
+            invalid.append(json.dumps(candidate))
+        for content in invalid:
+            try:
+                inspect_bundle(vault, bundle("invalid-canvas", [{"path": canvas_path, "mode": "create", "content": content}], operation_type="canvas"))
+            except TransactionValidationError as exc:
+                assert exc.code == "INVALID_CANVAS", (exc.code, str(exc), content)
+            else:
+                raise AssertionError(f"invalid canvas accepted: {content}")
+            assert not (vault / canvas_path).exists()
+        for path in ("wiki", "wiki/Pipe.md") if hasattr(os, "mkfifo") else ("wiki",):
+            candidate = copy.deepcopy(document)
+            candidate["nodes"][0]["file"] = path
+            try:
+                inspect_bundle(vault, bundle("nonregular-canvas-target", [{"path": canvas_path, "mode": "create", "content": json.dumps(candidate)}], operation_type="canvas"))
+            except TransactionValidationError as exc:
+                assert exc.code == "INVALID_CANVAS"
+            else:
+                raise AssertionError("Canvas references must reject nonregular files")
+        content = json.dumps(document, indent=1) + "\n"
+        apply_bundle(vault, bundle("valid-canvas-structure", [{"path": canvas_path, "mode": "create", "content": content}], operation_type="canvas"))
+        assert (vault / canvas_path).read_text() == content
+        restored = json.loads((vault / canvas_path).read_text())
+        assert restored == document
+        assert [node["id"] for node in restored["nodes"]] == ["first", "second"]
+
+
+def test_base_checks_report_the_supported_validation_depth() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        vault = make_vault(Path(td) / "vault")
+        path = "wiki/bases/Board.base"
+        operation = bundle("base-check-depth", [{"path": path, "mode": "create", "content": "views: []\n"}], operation_type="base")
+        plan = inspect_bundle(vault, operation)
+        assert plan["artifact_checks"][path] == "utf8-and-controls-only; native-yaml-and-formulas-unverified"
+        operation["writes"][0]["content"] = "views: []\x00\n"
+        try:
+            inspect_bundle(vault, operation)
+        except TransactionValidationError as exc:
+            assert exc.code == "INVALID_BASE"
+        else:
+            raise AssertionError("binary controls must be rejected before a Base write")
+
+
+def test_legacy_canvas_content_stays_recoverable() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        vault = make_vault(Path(td) / "vault")
+        original_validator = transaction_module._validate_native_artifact
+        transaction_module._validate_native_artifact = lambda *args, **kwargs: None
+        try:
+            apply_bundle(vault, bundle("legacy-unvalidated-canvas", [{"path": "wiki/canvases/legacy.canvas", "mode": "create", "content": "historically accepted content"}], operation_type="canvas"))
+        finally:
+            transaction_module._validate_native_artifact = original_validator
+        result = apply_bundle(vault, bundle("after-legacy-canvas", [{"path": "wiki/Later.md", "mode": "create", "content": "# Later\n"}]))
+        assert result["changed_paths"] == ["wiki/Later.md"]
+        assert (vault / "wiki/canvases/legacy.canvas").read_text() == "historically accepted content"
+
+
+def test_remove_operation_closes_directory_descriptors_before_rmdir() -> None:
+    if not transaction_module._supports_confined_dirfd():
+        return
+    with tempfile.TemporaryDirectory() as td:
+        vault = make_vault(Path(td) / "vault")
+        with MutationLock(vault) as mutation_lock:
+            with transaction_module._RuntimeStore.from_lock(
+                mutation_lock, create=True
+            ) as runtime:
+                operation = runtime.open_operation("close-before-rmdir", create=True)
+                assert operation is not None
+                with operation:
+                    backups_fd = operation.open_backups(create=True)
+                    assert backups_fd is not None
+                    events: list[tuple[str, int, int | None, set[int]]] = []
+                    closed_fds: set[int] = set()
+                    opened_child_fds: list[int] = []
+                    original_rmdir = transaction_module.os.rmdir
+                    original_close = transaction_module.os.close
+                    original_open_dir = transaction_module._open_runtime_directory_at
+
+                    def observed_open_dir(parent_fd, name, *, create):
+                        fd = original_open_dir(parent_fd, name, create=create)
+                        if name == "backups":
+                            opened_child_fds.append(fd)
+                        return fd
+
+                    def observed_close(fd):
+                        closed_fds.add(fd)
+                        return original_close(fd)
+
+                    def observed_rmdir(path, *args, **kwargs):
+                        events.append(
+                            (str(path), operation.fd, operation.backups_fd, set(closed_fds))
+                        )
+                        return original_rmdir(path, *args, **kwargs)
+
+                    transaction_module._open_runtime_directory_at = observed_open_dir
+                    transaction_module.os.close = observed_close
+                    transaction_module.os.rmdir = observed_rmdir
+                    try:
+                        runtime.remove_operation(operation)
+                    finally:
+                        transaction_module._open_runtime_directory_at = original_open_dir
+                        transaction_module.os.close = original_close
+                        transaction_module.os.rmdir = original_rmdir
+                    assert operation.fd == -1
+                    assert operation.backups_fd is None
+                    assert opened_child_fds, "expected backups child_fd to be opened"
+                    backups_events = [e for e in events if e[0] == "backups"]
+                    op_events = [e for e in events if e[0] == "close-before-rmdir"]
+                    assert backups_events and backups_events[0][2] is None, events
+                    assert all(fd in backups_events[0][3] for fd in opened_child_fds), (
+                        opened_child_fds,
+                        backups_events,
+                    )
+                    assert op_events and op_events[0][1] == -1 and op_events[0][2] is None, events
+
+
+def test_completed_history_recovery_skips_backup_reads_and_alias_scans() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        vault = make_vault(Path(td) / "vault")
+        (vault / "wiki/Note.md").write_text("v0\n", encoding="utf-8")
+        for index in range(1, 6):
+            current_hash = sha256_file(vault / "wiki/Note.md")
+            apply_bundle(
+                vault,
+                bundle(
+                    f"hist-{index:03d}",
+                    [{"path": "wiki/Note.md", "mode": "replace", "content": f"v{index}\n"}],
+                    {"wiki/Note.md": current_hash},
+                ),
+            )
+
+        backup_reads = 0
+        alias_checks = 0
+        original_read_backup = transaction_module._read_recovery_backup_at
+        original_alias_check = transaction_module._assert_no_existing_portable_alias
+
+        def counting_backup(*args, **kwargs):
+            nonlocal backup_reads
+            backup_reads += 1
+            return original_read_backup(*args, **kwargs)
+
+        def counting_alias(*args, **kwargs):
+            nonlocal alias_checks
+            alias_checks += 1
+            return original_alias_check(*args, **kwargs)
+
+        transaction_module._read_recovery_backup_at = counting_backup
+        transaction_module._assert_no_existing_portable_alias = counting_alias
+        try:
+            with MutationLock(vault) as mutation_lock:
+                assert recover_incomplete(vault, mutation_lock=mutation_lock) == []
+        finally:
+            transaction_module._read_recovery_backup_at = original_read_backup
+            transaction_module._assert_no_existing_portable_alias = original_alias_check
+        assert backup_reads == 0, f"expected 0 backup reads for completed ops, got {backup_reads}"
+        assert alias_checks == 0, f"expected 0 alias scans for completed ops, got {alias_checks}"
+
+
+def test_prune_transactions_skips_active_and_pending_checkpoints_and_unbricks_cap() -> None:
+    from claude_obsidian.transaction import prune_transactions
+
+    with tempfile.TemporaryDirectory() as td:
+        vault = make_vault(Path(td) / "vault")
+        tx = vault / ".vault-meta/transactions"
+        tx.mkdir(parents=True)
+        for index in range(12):
+            op = tx / f"done-{index:03d}"
+            op.mkdir()
+            (op / "journal.json").write_text(
+                json.dumps(
+                    {
+                        "state": "complete",
+                        "completed_epoch": 1000 + index,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (op / "changed-paths.json").write_text(
+                json.dumps({"schema": "claude-obsidian.transaction-result.v1"}),
+                encoding="utf-8",
+            )
+        # Complete journal missing changed-paths.json (crashed before receipt) must NOT be pruned.
+        missing_receipt = tx / "missing-receipt-op"
+        missing_receipt.mkdir()
+        (missing_receipt / "journal.json").write_text(
+            json.dumps({"state": "complete", "completed_epoch": 50}),
+            encoding="utf-8",
+        )
+        # Active operation and pending checkpoint operation must NEVER be pruned.
+        active = tx / "active-op"
+        active.mkdir()
+        (active / "journal.json").write_text(
+            json.dumps({"state": "applying", "started_epoch": 500}),
+            encoding="utf-8",
+        )
+        pending_cp = tx / "pending-cp-op"
+        pending_cp.mkdir()
+        (pending_cp / "journal.json").write_text(
+            json.dumps({"state": "complete", "completed_epoch": 100}),
+            encoding="utf-8",
+        )
+        (pending_cp / "changed-paths.json").write_text(
+            json.dumps({"schema": "claude-obsidian.transaction-result.v1"}),
+            encoding="utf-8",
+        )
+        (pending_cp / "checkpoint.pending.json").write_text(
+            json.dumps({"schema": "claude-obsidian.checkpoint-pending.v1"}),
+            encoding="utf-8",
+        )
+
+        # Simulate a vault already past MAX_TRANSACTION_RUNTIME_ENTRIES (e.g., cap=5).
+        original_cap = transaction_module.MAX_TRANSACTION_RUNTIME_ENTRIES
+        transaction_module.MAX_TRANSACTION_RUNTIME_ENTRIES = 5
+        try:
+            preview = prune_transactions(vault, keep_last=2, apply=False)
+            assert preview["status"] == "dry-run"
+            assert preview["prunable_count"] == 10
+            assert preview["pruned_count"] == 0
+            assert preview["retained_count"] == 5
+
+            applied = prune_transactions(vault, keep_last=2, apply=True)
+            assert applied["status"] == "pruned"
+            assert applied["pruned_count"] == 10
+            assert applied["retained_count"] == 5
+        finally:
+            transaction_module.MAX_TRANSACTION_RUNTIME_ENTRIES = original_cap
+
+        remaining = sorted(p.name for p in tx.iterdir() if p.is_dir())
+        assert remaining == [
+            "active-op",
+            "done-010",
+            "done-011",
+            "missing-receipt-op",
+            "pending-cp-op",
+        ], remaining
+
+        # Malformed active-transactions.json must fall back cleanly instead of bricking apply_bundle.
+        (vault / ".vault-meta/active-transactions.json").write_text(
+            json.dumps({"schema": "claude-obsidian.active-transactions.v1", "active": ["../bad"]}),
+            encoding="utf-8",
+        )
+        with MutationLock(vault) as lock:
+            with transaction_module._RuntimeStore.from_lock(lock, create=False) as runtime:
+                assert runtime.read_active_state() is None
+
+
+def test_validate_markdown_accepts_crlf_empty_eof_and_yaml_ellipsis() -> None:
+    valid_samples = (
+        "---\r\ntitle: CRLF\r\n---\r\n\r\n# Body\r\n",
+        "---\n---\n\n# Empty frontmatter\n",
+        "---\ntitle: EOF\n---",
+        "---\ntitle: Ellipsis\n...\n# Body\n",
+    )
+    for sample in valid_samples:
+        transaction_module._validate_markdown(sample.encode("utf-8"), "wiki/Test.md")
+
+    for broken in ("---\ntitle: Unterminated\n# No close\n",):
+        try:
+            transaction_module._validate_markdown(broken.encode("utf-8"), "wiki/Bad.md")
+        except TransactionValidationError as exc:
+            assert exc.code == "INVALID_MARKDOWN"
+        else:
+            raise AssertionError(f"expected INVALID_MARKDOWN for {broken!r}")
+
+
+def test_lock_helpers_handle_boot_id_flock_held_permission_error_and_sigterm_guard() -> None:
+    import signal
+    from unittest import mock
+    from claude_obsidian import locks as locks_module
+
+    # PermissionError on os.kill must return None (unknown), never False (dead).
+    with mock.patch.object(locks_module.os, "kill", side_effect=PermissionError):
+        assert locks_module.process_alive(12345) is None
+
+    now = time.time()
+    with tempfile.TemporaryDirectory() as td:
+        root_dir = Path(td)
+        dir_fd = os.open(root_dir, os.O_RDONLY)
+        try:
+            st = os.fstat(dir_fd)
+            # Rebooted boot_id reaps immediately on a verified local FS even when age < stale_after.
+            with (
+                mock.patch.object(locks_module, "host_boot_id", return_value="new-boot-id"),
+                mock.patch.object(locks_module, "is_local_kernel_filesystem", return_value=True),
+            ):
+                reap_boot = locks_module.may_reap_lock_owner(
+                    {
+                        "host": socket.gethostname(),
+                        "pid": 999999,
+                        "started_epoch": now - 1.0,
+                        "boot_id": "old-boot-id",
+                        "flock_held": True,
+                        "root_dev": int(st.st_dev),
+                        "root_ino": int(st.st_ino),
+                    },
+                    now=now,
+                    lock_fd=dir_fd,
+                    stale_after=3600.0,
+                    force_stale_lock=False,
+                    root_fd=dir_fd,
+                    caller_holds_flock=True,
+                )
+                assert reap_boot is True
+
+            # Rebooted boot_id on a remote/cloud mount (local_fs=False) does NOT fast-reap.
+            with (
+                mock.patch.object(locks_module, "host_boot_id", return_value="new-boot-id"),
+                mock.patch.object(locks_module, "is_local_kernel_filesystem", return_value=False),
+            ):
+                reap_boot_remote = locks_module.may_reap_lock_owner(
+                    {
+                        "host": socket.gethostname(),
+                        "pid": 999999,
+                        "started_epoch": now - 1.0,
+                        "boot_id": "old-boot-id",
+                        "flock_held": True,
+                    },
+                    now=now,
+                    lock_fd=dir_fd,
+                    stale_after=3600.0,
+                    force_stale_lock=False,
+                    root_fd=dir_fd,
+                    caller_holds_flock=True,
+                    alive_checker=lambda _pid: False,
+                )
+                assert reap_boot_remote is False
+
+            # Malformed owner.json ({}) can still be reaped with force_stale_lock once past stale_after.
+            assert (
+                locks_module.may_reap_lock_owner(
+                    {},
+                    now=now + 100.0,
+                    lock_fd=dir_fd,
+                    stale_after=10.0,
+                    force_stale_lock=True,
+                )
+                is True
+            )
+
+            # Same-boot flock_held on verified local_fs reaps immediately even when age < stale_after.
+            with (
+                mock.patch.object(locks_module, "host_boot_id", return_value="same-boot-id"),
+                mock.patch.object(locks_module, "is_local_kernel_filesystem", return_value=True),
+            ):
+                reap_flock = locks_module.may_reap_lock_owner(
+                    {
+                        "host": socket.gethostname(),
+                        "pid": 999999,
+                        "started_epoch": now - 1.0,
+                        "boot_id": "same-boot-id",
+                        "flock_held": True,
+                        "root_dev": int(st.st_dev),
+                        "root_ino": int(st.st_ino),
+                    },
+                    now=now,
+                    lock_fd=dir_fd,
+                    stale_after=3600.0,
+                    force_stale_lock=False,
+                    root_fd=dir_fd,
+                    caller_holds_flock=True,
+                )
+                assert reap_flock is True
+
+            # Remote/FUSE filesystem (local_fs=False) with same boot_id does NOT reap early without force.
+            with (
+                mock.patch.object(locks_module, "host_boot_id", return_value="same-boot-id"),
+                mock.patch.object(locks_module, "is_local_kernel_filesystem", return_value=False),
+            ):
+                reap_remote = locks_module.may_reap_lock_owner(
+                    {
+                        "host": socket.gethostname(),
+                        "pid": 999999,
+                        "started_epoch": now - 1.0,
+                        "boot_id": "same-boot-id",
+                        "flock_held": True,
+                        "root_dev": int(st.st_dev),
+                        "root_ino": int(st.st_ino),
+                    },
+                    now=now,
+                    lock_fd=dir_fd,
+                    stale_after=3600.0,
+                    force_stale_lock=False,
+                    root_fd=dir_fd,
+                    caller_holds_flock=True,
+                    alive_checker=lambda _pid: False,
+                )
+                assert reap_remote is False
+        finally:
+            os.close(dir_fd)
+
+    # Nested guard_termination preserves outer handler safely and raises TerminationRequested.
+    if hasattr(signal, "SIGTERM"):
+        before = signal.getsignal(signal.SIGTERM)
+        with locks_module.guard_termination():
+            with locks_module.guard_termination():
+                active_handler = signal.getsignal(signal.SIGTERM)
+                try:
+                    active_handler(signal.SIGTERM, None)
+                except locks_module.TerminationRequested:
+                    pass
+                else:
+                    raise AssertionError("SIGTERM guard did not raise TerminationRequested")
+        assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_audit_remediation_invariants_for_address_requests_content_file_prune_and_rollback() -> None:
+    from claude_obsidian import locks as locks_module
+    from claude_obsidian.transaction import prune_transactions
+
+    # HIGH-1: local filesystem detection works on this host (including Linux Btrfs & tmpfs).
+    if sys.platform.startswith("linux"):
+        fd = os.open(Path(__file__).resolve().parent, os.O_RDONLY)
+        try:
+            assert locks_module.is_local_kernel_filesystem(fd) is True
+        finally:
+            os.close(fd)
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        vault = make_vault(base / "vault")
+
+        # VULN-012: prune_transactions(apply=False) is strictly read-only on fresh vault.
+        ro_prune = prune_transactions(vault, keep_last=2, apply=False)
+        assert ro_prune["status"] == "noop"
+        assert not (vault / ".vault-meta").exists()
+
+        # CRIT-2: address_requests cannot target non-wiki/.md paths like .raw/s.md.
+        bad_addr_bundle = {
+            "schema": BUNDLE_SCHEMA,
+            "operation_id": "bad-addr-req",
+            "operation_type": "ingest",
+            "expected_hashes": {".raw/s.md": None},
+            "writes": [
+                {
+                    "path": ".raw/s.md",
+                    "mode": "create",
+                    "content": "---\ntitle: Raw\n---\n# Raw\n",
+                }
+            ],
+            "address_requests": [{"path": ".raw/s.md", "prefix": "c"}],
+        }
+        try:
+            inspect_bundle(vault, bad_addr_bundle)
+        except TransactionValidationError as exc:
+            assert exc.code == "INVALID_ADDRESS_REQUEST", exc.code
+        else:
+            raise AssertionError("non-wiki address_requests must fail")
+
+        # VULN-002: address_requests with content_file still requires matching sha256.
+        draft = base / "draft.md"
+        draft.write_text("---\ntitle: Draft\n---\n# Draft\n", encoding="utf-8")
+        no_hash_bundle = {
+            "schema": BUNDLE_SCHEMA,
+            "operation_id": "addr-no-hash",
+            "operation_type": "ingest",
+            "expected_hashes": {"wiki/concepts/Draft.md": None},
+            "writes": [
+                {
+                    "path": "wiki/concepts/Draft.md",
+                    "mode": "create",
+                    "content_file": str(draft),
+                }
+            ],
+            "address_requests": [{"path": "wiki/concepts/Draft.md", "prefix": "c"}],
+        }
+        try:
+            inspect_bundle(vault, no_hash_bundle)
+        except TransactionValidationError as exc:
+            assert exc.code == "CONTENT_HASH_REQUIRED", exc.code
+        else:
+            raise AssertionError("content_file in address_requests must require sha256")
+
+        wrong_hash_bundle = json.loads(json.dumps(no_hash_bundle))
+        wrong_hash_bundle["writes"][0]["sha256"] = "0" * 64
+        try:
+            inspect_bundle(vault, wrong_hash_bundle)
+        except TransactionValidationError as exc:
+            assert exc.code == "CONTENT_HASH_MISMATCH", exc.code
+        else:
+            raise AssertionError("content_file in address_requests must verify sha256")
+
+        # VULN-003: relative content_file rejects '..' traversal and intermediate symlink dirs.
+        bdir = base / "bdir"
+        bdir.mkdir()
+        outside = base / "outside"
+        outside.mkdir()
+        secret = outside / "secret.md"
+        secret.write_text("# Secret\n", encoding="utf-8")
+        (bdir / "linkdir").symlink_to(outside, target_is_directory=True)
+        for rel_cf, expected_code in (
+            ("../outside/secret.md", "CONTENT_FILE_TRAVERSAL"),
+            ("linkdir/secret.md", "CONTENT_FILE_SYMLINK"),
+        ):
+            bfile = bdir / "bundle.json"
+            bfile.write_text(
+                json.dumps(
+                    {
+                        "schema": BUNDLE_SCHEMA,
+                        "operation_id": f"cf-{expected_code.lower()}",
+                        "operation_type": "generic",
+                        "expected_hashes": {"wiki/X.md": None},
+                        "writes": [
+                            {
+                                "path": "wiki/X.md",
+                                "mode": "create",
+                                "content_file": rel_cf,
+                                "sha256": sha256_file(secret),
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            try:
+                inspect_bundle(vault, bfile)
+            except TransactionValidationError as exc:
+                assert exc.code == expected_code, (rel_cf, exc.code)
+            else:
+                raise AssertionError(f"expected {expected_code} for {rel_cf}")
+
+        # HIGH-2: clean rollback clears operation_id from active-transactions.json.
+        rb_bundle = bundle(
+            "clean-rollback-clears-active",
+            [
+                {"path": "wiki/R1.md", "mode": "create", "content": "# R1\n"},
+                {"path": "wiki/R2.md", "mode": "create", "content": "# R2\n"},
+            ],
+        )
+        try:
+            apply_bundle(vault, rb_bundle, fail_after=1)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("expected injected failure")
+        active_doc = json.loads(
+            (vault / ".vault-meta/active-transactions.json").read_text(encoding="utf-8")
+        )
+        assert "clean-rollback-clears-active" not in active_doc["active"], active_doc
+
+        # WSL2 DrvFs/SMB lock release safety: lock_fd must be closed before os.rmdir().
+        real_rmdir = transaction_module.os.rmdir
+        saw_closed_before_rmdir = False
+        lock = MutationLock(vault)
+        lock.acquire()
+        observed_lock_fd = lock._lock_fd
+        assert observed_lock_fd is not None
+
+        def checking_rmdir(path, *, dir_fd=None):
+            nonlocal saw_closed_before_rmdir
+            if path == "mutation.lock":
+                assert lock._lock_fd is None, "lock_fd must be closed before os.rmdir"
+                saw_closed_before_rmdir = True
+            return real_rmdir(path, dir_fd=dir_fd)
+
+        transaction_module.os.rmdir = checking_rmdir
+        try:
+            lock.release()
+        finally:
+            transaction_module.os.rmdir = real_rmdir
+        assert saw_closed_before_rmdir
+
+        # CLI catches TerminationRequested cleanly with POSIX 128 + SIGTERM exit code.
+        import signal as signal_mod
+        from claude_obsidian import cli as cli_module
+        from claude_obsidian.errors import TerminationRequested
+
+        orig_build_parser = cli_module.build_parser
+
+        class _SigtermParser:
+            def parse_args(self, _argv=None):
+                class _NS:
+                    @staticmethod
+                    def handler(_args):
+                        raise TerminationRequested("SIGTERM received")
+
+                return _NS()
+
+        cli_module.build_parser = lambda: _SigtermParser()
+        try:
+            rc = cli_module.main(["doctor"])
+            assert rc == 128 + int(getattr(signal_mod, "SIGTERM", 15)), rc
+        finally:
+            cli_module.build_parser = orig_build_parser
+
+
+def test_lock_start_ticks_and_nonlocal_fstatfs_rejection() -> None:
+    from unittest import mock
+    from claude_obsidian import locks as locks_module
+
+    assert locks_module.process_start_ticks(0) is None
+    assert locks_module.process_start_ticks(-5) is None
+
+    if sys.platform.startswith("linux"):
+        my_ticks = locks_module.process_start_ticks(os.getpid())
+        assert isinstance(my_ticks, int) and not isinstance(my_ticks, bool) and my_ticks > 0
+
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            dir_fd = os.open(td, os.O_RDONLY)
+            try:
+                base_owner = {
+                    "host": socket.gethostname(),
+                    "pid": os.getpid(),
+                    "started_epoch": now - 600.0,
+                    "boot_id": locks_module.host_boot_id(),
+                    "pid_ns": locks_module.current_pid_namespace(),
+                    "flock_held": False,
+                }
+                # Matching start ticks keeps a live owner protected even past stale_after.
+                assert (
+                    locks_module.may_reap_lock_owner(
+                        {**base_owner, "pid_start_ticks": my_ticks},
+                        now=now,
+                        lock_fd=dir_fd,
+                        stale_after=60.0,
+                        force_stale_lock=False,
+                    )
+                    is False
+                )
+                # Mismatched start ticks proves the PID was recycled and allows reaping.
+                assert (
+                    locks_module.may_reap_lock_owner(
+                        {**base_owner, "pid_start_ticks": my_ticks + 1},
+                        now=now,
+                        lock_fd=dir_fd,
+                        stale_after=60.0,
+                        force_stale_lock=False,
+                    )
+                    is True
+                )
+                # Non-local Linux fstatfs magics (FUSE, 9p/DrvFs, NFS, SMB2, unknown) fail closed.
+                for remote_magic in (0x65735546, 0x01021997, 0x6969, 0xFE534D42, 0xDEADBEEF):
+                    with mock.patch.object(
+                        locks_module, "_linux_fstatfs_magic", return_value=remote_magic
+                    ):
+                        assert locks_module.is_local_kernel_filesystem(dir_fd) is False, hex(
+                            remote_magic
+                        )
+            finally:
+                os.close(dir_fd)
+
+    # Darwin fstatfs type checks accept local APFS/HFS and reject network/FUSE/unknown types.
+    with mock.patch.object(locks_module.sys, "platform", "darwin"):
+        with mock.patch.object(locks_module, "_darwin_fstatfs_type", return_value="apfs"):
+            assert locks_module.is_local_kernel_filesystem(0) is True
+        for remote_type in ("smbfs", "nfs", "macfuse", "osxfuse", None):
+            with mock.patch.object(
+                locks_module, "_darwin_fstatfs_type", return_value=remote_type
+            ):
+                assert locks_module.is_local_kernel_filesystem(0) is False, remote_type
 
 
 if __name__ == "__main__":

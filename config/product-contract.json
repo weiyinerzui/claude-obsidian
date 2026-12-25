@@ -23,6 +23,16 @@
       ]
     },
     {
+      "id": "antigravity",
+      "support_level": "compatible",
+      "implementation_paths": [
+        "AGENTS.md",
+        "GEMINI.md",
+        "scripts/setup-multi-agent.sh",
+        "skills"
+      ]
+    },
+    {
       "id": "claude-code",
       "support_level": "native",
       "implementation_paths": [
@@ -43,6 +53,7 @@
       "id": "cursor",
       "support_level": "compatible",
       "implementation_paths": [
+        ".cursor/rules/claude-obsidian.mdc",
         "scripts/setup-multi-agent.sh",
         "skills"
       ]
@@ -51,6 +62,7 @@
       "id": "gemini-cli",
       "support_level": "compatible",
       "implementation_paths": [
+        "GEMINI.md",
         "scripts/setup-multi-agent.sh",
         "skills"
       ]
@@ -67,6 +79,16 @@
       "id": "windsurf",
       "support_level": "compatible",
       "implementation_paths": [
+        ".windsurf/rules/claude-obsidian.md",
+        "scripts/setup-multi-agent.sh",
+        "skills"
+      ]
+    },
+    {
+      "id": "zcode",
+      "support_level": "compatible",
+      "implementation_paths": [
+        "ZCODE.md",
         "scripts/setup-multi-agent.sh",
         "skills"
       ]
@@ -76,6 +98,14 @@
     {
       "id": "agent-skills-link",
       "host": "agent-skills-compatible",
+      "implementation_paths": [
+        "scripts/setup-multi-agent.sh",
+        "skills"
+      ]
+    },
+    {
+      "id": "antigravity-skills-link",
+      "host": "antigravity",
       "implementation_paths": [
         "scripts/setup-multi-agent.sh",
         "skills"
@@ -138,6 +168,14 @@
         "scripts/setup-multi-agent.sh",
         "skills"
       ]
+    },
+    {
+      "id": "zcode-skills-link",
+      "host": "zcode",
+      "implementation_paths": [
+        "scripts/setup-multi-agent.sh",
+        "skills"
+      ]
     }
   ],
   "privacy_defaults": {
@@ -159,6 +197,14 @@
     "new_configuration_optional": true
   },
   "release_gates": [
+    {
+      "id": "host-compatibility",
+      "required": true,
+      "verification": {
+        "type": "manual",
+        "evidence": "Validate the clean extracted artifact with the current target host validator and record its version, output and exit status separately from isolated install/load/discovery tests. Identity validation failures remain blockers to promotion until the owner chooses and verifies a compatible migration. A public identity changes only with owner approval and a marketplace renames entry that migrates the former identity, with migration and rollback evidence recorded. Never silently waive a failed validator."
+      }
+    },
     {
       "id": "artifact-safety",
       "required": true,

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
-from .json_utils import parse_finite_json_float
+from .json_utils import strict_json_loads as _strict_json_loads
 
 WORKSPACE_CONFIG = ".claude-obsidian.json"
 VAULT_SCHEMA = "claude-obsidian.workspace.v1"
@@ -88,12 +88,17 @@ def read_open_flags() -> int:
 
     ``O_BINARY`` matters: the Windows CRT defaults descriptors to text mode,
     which strips ``\\r\\n`` during reads and silently corrupts content hashes.
+    ``O_NONBLOCK`` keeps a FIFO or device planted at a regular-file path from
+    blocking the open; every caller ``fstat``-requires a regular file before
+    reading, and the flag does not change reads of regular files. Windows has
+    no such flag and no FIFO namespace at these paths.
     """
 
     return (
         os.O_RDONLY
         | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_BINARY", 0)
     )
 
@@ -122,6 +127,29 @@ def is_name_surrogate(value: os.stat_result) -> bool:
         stat.S_ISLNK(value.st_mode)
         or getattr(value, "st_reparse_tag", 0) in _NAME_SURROGATE_REPARSE_TAGS
     )
+
+
+def linked_path_hint(path: str | os.PathLike[str] | Path) -> str | None:
+    """Explain the first link in an absolute path for a no-follow refusal.
+
+    Returns None when no component is a link. Otherwise names the link and
+    the resolved path a caller can pass instead, since system links such as
+    /home on Fedora Atomic or /tmp on macOS are a common, innocent cause.
+    """
+
+    path = Path(path)
+    cursor = Path(path.anchor)
+    for part in path.parts[1:]:
+        cursor = cursor / part
+        try:
+            if is_name_surrogate(cursor.lstat()):
+                return (
+                    f"{cursor} is a symbolic link or junction and links are not "
+                    f"followed; pass the resolved path instead: {os.path.realpath(path)}"
+                )
+        except OSError:
+            return None
+    return None
 
 
 def assert_unaliased_directory(path: str | os.PathLike[str] | Path) -> os.stat_result:
@@ -153,26 +181,6 @@ def is_same_object(left: os.stat_result, right: os.stat_result) -> bool:
     if left.st_ino == 0 or right.st_ino == 0:
         return False
     return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
-
-
-def _strict_json_loads(value: str) -> object:
-    def reject_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        result: dict[str, object] = {}
-        for key, item in pairs:
-            if key in result:
-                raise ValueError(f"duplicate JSON object key: {key}")
-            result[key] = item
-        return result
-
-    def reject_constant(constant: str) -> None:
-        raise ValueError(f"non-finite JSON number is not permitted: {constant}")
-
-    return json.loads(
-        value,
-        object_pairs_hook=reject_duplicates,
-        parse_constant=reject_constant,
-        parse_float=parse_finite_json_float,
-    )
 
 
 def assert_within(
@@ -356,6 +364,27 @@ def assert_not_plugin_tree(
             "refusing to write mutable vault state into plugin templates, examples, or other product files",
         )
     return resolved
+
+
+RESERVED_WINDOWS_DEVICE_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CONIN$",
+        "CONOUT$",
+        "CLOCK$",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+        "COM\u00b9",
+        "COM\u00b2",
+        "COM\u00b3",
+        "LPT\u00b9",
+        "LPT\u00b2",
+        "LPT\u00b3",
+    }
+)
 
 
 def resolve_vault_root(

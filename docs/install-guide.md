@@ -2,7 +2,7 @@
 
 claude-obsidian has two independent parts:
 
-1. the product package—skills, portable core, Claude adapter, and templates;
+1. the product package (skills, portable core, Claude adapter, and templates);
 2. a user-owned Obsidian vault containing mutable knowledge.
 
 Do not use an installed plugin cache as the vault. A source clone is suitable
@@ -16,11 +16,11 @@ for development, but a normal user vault should be a separate directory.
 - Bash for installer and optional legacy-extension scripts
 - Git only for source development, release builds, or explicit checkpoints
 - On Windows: WSL for vault writes; native Windows supports read-only
-  inspection and dry-runs — see the [Windows and WSL guide](windows-wsl.md)
+  inspection and dry-runs, see the [Windows and WSL guide](windows-wsl.md)
 
 ## Claude Code marketplace
 
-Add the artifact-clean public catalog and install the namespaced plugin:
+Add the public catalog and install the namespaced plugin:
 
 ```bash
 claude plugin marketplace add AgriciDaniel/claude-obsidian
@@ -28,7 +28,9 @@ claude plugin install claude-obsidian@agricidaniel-claude-obsidian
 claude plugin list
 ```
 
-The private development tree deliberately has no
+Upgrading from 2.x or 3.0.0? See [Upgrade and rollback](#upgrade-and-rollback).
+
+A private development tree that holds contributor-vault state has no
 `.claude-plugin/marketplace.json`; it can contain contributor-vault state and
 must not be added as a marketplace. The deterministic release builder injects
 that manifest only into its audited output. The public default branch must be
@@ -62,12 +64,22 @@ bash scripts/setup-multi-agent.sh --apply
 ```
 
 It links each canonical `skills/<name>/` directory into the host's direct
-`<skill-root>/<name>/SKILL.md` discovery layout. Destinations are created only
-when absent; an existing skill or link is never replaced. Check readiness
-without writing:
+`<skill-root>/<name>/SKILL.md` discovery layout and deduplicates by resolved
+destination root. Codex and Gemini CLI both discover `~/.agents/skills/`, so the
+default install writes those 15 links once instead of creating a duplicate copy
+under `~/.gemini/skills/`. Destinations are created only when absent; an
+existing skill or link is never replaced. Check readiness without writing:
 
 ```bash
 bash scripts/setup-multi-agent.sh --check
+```
+
+Antigravity supports either user-level (`~/.gemini/config/skills/`) or
+workspace-local (`<workspace>/.agents/skills/`) discovery:
+
+```bash
+bash scripts/setup-multi-agent.sh --host antigravity --apply
+bash scripts/setup-multi-agent.sh --host antigravity --workspace <workspace> --apply
 ```
 
 Cursor and Windsurf use workspace-local discovery and require an explicit
@@ -89,12 +101,13 @@ You can also create equivalent per-skill links manually. For each `<name>` under
 the product's `skills/` directory, link that directory at:
 
 ```text
-Codex:     ~/.agents/skills/<name>          -> <product-repository>/skills/<name>
-OpenCode:  ~/.config/opencode/skills/<name> -> <product-repository>/skills/<name>
-Gemini:    ~/.gemini/skills/<name>          -> <product-repository>/skills/<name>
-ZCode:     ~/.zcode/skills/<name>           -> <product-repository>/skills/<name>
-Cursor:    <workspace>/.cursor/skills/<name>   -> <product-repository>/skills/<name>
-Windsurf:  <workspace>/.windsurf/skills/<name> -> <product-repository>/skills/<name>
+Codex / Gemini CLI:      ~/.agents/skills/<name>          -> <product-repository>/skills/<name>
+OpenCode:                ~/.config/opencode/skills/<name> -> <product-repository>/skills/<name>
+Antigravity (user):      ~/.gemini/config/skills/<name>   -> <product-repository>/skills/<name>
+Antigravity (workspace): <workspace>/.agents/skills/<name> -> <product-repository>/skills/<name>
+ZCode:                   ~/.zcode/skills/<name>           -> <product-repository>/skills/<name>
+Cursor:                  <workspace>/.cursor/skills/<name>   -> <product-repository>/skills/<name>
+Windsurf:                <workspace>/.windsurf/skills/<name> -> <product-repository>/skills/<name>
 ```
 
 ## Create a new vault
@@ -117,14 +130,14 @@ python3 scripts/claude-obsidian.py init <new-vault> \
 
 The generated vault contains:
 
-- `.gitignore`—privacy-safe defaults excluding `.vault-meta/` runtime state,
+- `.gitignore`, privacy-safe defaults excluding `.vault-meta/` runtime state,
   Obsidian workspace state, and live `.mcp.json` launch configuration;
-- `.claude-obsidian.json`—workspace identity and vault selection;
-- `inbox/`—visible source intake;
-- `.raw/`—immutable source payloads and legacy delta manifest;
-- `wiki/`—index, log, hot cache, overview, and generated notes;
-- `.obsidian/`—minimal non-destructive Obsidian defaults;
-- `.vault-meta/`—ignored runtime state created when needed.
+- `.claude-obsidian.json`, workspace identity and vault selection;
+- `inbox/`, visible source intake;
+- `.raw/`, immutable source payloads and legacy delta manifest;
+- `wiki/`, index, log, hot cache, overview, and generated notes;
+- `.obsidian/`, minimal non-destructive Obsidian defaults;
+- `.vault-meta/`, ignored runtime state created when needed.
 
 Initialization does not add an upstream Git remote or install community
 plugins. Open the new directory through Obsidian's vault picker.
@@ -178,6 +191,11 @@ python3 scripts/claude-obsidian.py doctor --vault <vault>
 python3 scripts/claude-obsidian.py contracts --verify --vault <vault>
 ```
 
+Doctor checks metadata directory safety and write/search permissions without
+creating files. A missing `.vault-meta` is ready only when the vault directory
+permits its creation. Readiness is a point-in-time diagnostic; transactions
+still recheck paths, conflicts and permissions before applying changes.
+
 ## Optional configuration
 
 The portable filesystem transport always remains available. Detect an active,
@@ -222,6 +240,53 @@ extraction is not built into the core; those formats currently receive bounded
 metadata unless a separately configured adapter is explicitly approved.
 
 ## Upgrade and rollback
+
+The Claude plugin is `claude-obsidian`, and its commands are
+`/claude-obsidian:*`. From 2.x, update it as usual:
+
+```bash
+claude plugin marketplace update agricidaniel-claude-obsidian
+claude plugin update claude-obsidian@agricidaniel-claude-obsidian
+```
+
+Version 3.0.0 alone was named `agricidaniel-obsidian`. If you installed it,
+the marketplace `renames` map moves you back, then you install once:
+
+```bash
+claude plugin marketplace update agricidaniel-claude-obsidian
+claude plugin install claude-obsidian@agricidaniel-claude-obsidian
+```
+
+Restart Claude Code after either path. Managed settings that name
+`agricidaniel-obsidian` need an administrator change. See the
+[namespace migration](namespace-migration.md) for verification and rollback.
+
+For non-Claude hosts (Codex, OpenCode, Gemini CLI, Antigravity, ZCode, Cursor,
+and Windsurf), pull the updated product clone and re-check or refresh links:
+
+```bash
+git pull
+bash scripts/setup-multi-agent.sh --check
+bash scripts/setup-multi-agent.sh --apply
+```
+
+Pass the same `--host` and `--workspace` flags you used during installation.
+Existing skill symlinks automatically see updated skill text after `git pull`;
+`--apply` only adds links for any newly introduced skills without overwriting
+existing files.
+
+Gemini CLI links moved in 3.1.0 from `~/.gemini/skills/` to the shared
+`~/.agents/skills/` root that Codex also reads. `--apply` creates the new links
+but leaves the old ones in place, and `--check` does not report them. After
+upgrading, list `~/.gemini/skills/` and remove the per-skill symlinks that point
+into this product's `skills/` directory, so Gemini CLI does not discover the
+same skills from two roots:
+
+```bash
+find ~/.gemini/skills -maxdepth 1 -type l -lname '*/skills/*' -print
+```
+
+Review that list, then delete only the links that resolve into this product.
 
 Upgrade product code independently from the user vault. Before a migration or
 large ingest, make a normal backup or snapshot. Knowledge writes are journaled;

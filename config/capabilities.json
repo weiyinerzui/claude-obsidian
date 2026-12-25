@@ -71,7 +71,7 @@
       "confirmation": {
         "mutation": "operation_scope",
         "network_egress": "not_applicable",
-        "destructive": "forbidden"
+        "destructive": "explicit"
       },
       "configuration": {
         "path_requirements": [],
@@ -359,10 +359,12 @@
       "id": "wiki-cli",
       "tier": "extension",
       "implementation_paths": [
+        "claude_obsidian/transport_probe.py",
         "skills/wiki-cli/SKILL.md",
         "scripts/detect-transport.sh"
       ],
       "read_scope": [
+        "plugin:claude_obsidian/transport_probe.py",
         "plugin:scripts/detect-transport.sh",
         "plugin:skills/wiki-cli/**",
         "plugin:skills/wiki/references/operation-transactions.md",
@@ -603,6 +605,7 @@
         "scripts/setup-retrieve.sh",
         "scripts/bm25-index.py",
         "scripts/contextual-prefix.py",
+        "claude_obsidian/ollama.py",
         "scripts/rerank.py",
         "scripts/retrieve.py"
       ],

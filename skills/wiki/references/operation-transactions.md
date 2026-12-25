@@ -71,7 +71,7 @@ operation types cannot target them.
 
 Operation types are enforced authorities, not labels: `base` writes only
 `wiki/**/*.base`; `canvas` writes canvases under `wiki/canvases/` and its
-optional `index.md`; `fold` writes exactly one `wiki/folds/*.md` page plus
+optional `_index.md`; `fold` writes exactly one `wiki/folds/*.md` page plus
 `wiki/index.md` and `wiki/log.md`; `configuration` writes only
 `.vault-meta/mode.json`; and `capture` creates only `.raw/captured/*` payloads.
 Save, Markdown, lint repair, and generic extension bundles remain confined to
@@ -98,7 +98,7 @@ I/O, so replacing a public root, metadata, transaction, operation, or backup
 entry cannot redirect reads, writes, rollback, or cleanup outside the selected
 vault. This confinement requires POSIX directory descriptors and
 `fcntl.flock`; Windows users must run the skill under WSL rather than native
-Windows or Git Bash (setup and troubleshooting: `docs/windows-wsl.md`).
+Windows or Git Bash (setup and troubleshooting: `$PRODUCT_ROOT/docs/windows-wsl.md`).
 
 ## Required coupled writes
 
@@ -109,7 +109,8 @@ Windows or Git Bash (setup and troubleshooting: `docs/windows-wsl.md`).
   separate approved transaction.
 - Fold: fold page, index, log.
 - Canvas: canvas plus catalog metadata only when that metadata changes.
-- Lint repair: approved fixes plus regenerated report/index.
+- Lint repair: approved fixes plus updated active index or MOC when navigation
+  changed (lint reports stay read-only in chat or stdout).
 - Query: read-only. Delegate persistence to Save.
 
 ## Failure behavior

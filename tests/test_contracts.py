@@ -21,6 +21,7 @@ from claude_obsidian.contracts import (
     evaluate_capabilities,
     validate_contracts,
 )
+from claude_obsidian.paths import supports_confined_dirfd
 from claude_obsidian.transaction import OPERATION_TYPES
 from claude_obsidian.vault_ops import build_vault_bundle
 
@@ -113,7 +114,7 @@ class CanonicalContractTests(unittest.TestCase):
     def test_canonical_core_capabilities_report_only_behavioral_verification(
         self,
     ) -> None:
-        if os.name == "nt":
+        if not supports_confined_dirfd():
             self.skipTest(
                 "wiki/wiki-lint verifiers exercise vault mutation, which native "
                 "Windows refuses by design (UNSUPPORTED_PLATFORM), so verified "
@@ -164,6 +165,14 @@ class CanonicalContractTests(unittest.TestCase):
                 self.assertTrue(
                     capability.get("verification_reason", "").strip(), capability["id"]
                 )
+
+    def test_canvas_removal_requires_explicit_consent(self) -> None:
+        document = _read(ROOT / "config" / "capabilities.json")
+        canvas = next(item for item in document["capabilities"] if item["id"] == "canvas")
+        self.assertEqual("explicit", canvas["confirmation"]["destructive"])
+        skill = (ROOT / "skills/canvas/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("node or edge removal", skill)
+        self.assertIn("explicit consent", skill)
 
     def test_wiki_cli_and_lint_scopes_are_least_privilege(self) -> None:
         document = _read(ROOT / "config" / "capabilities.json")
